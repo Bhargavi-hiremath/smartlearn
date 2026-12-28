@@ -1,41 +1,157 @@
-import io, os, time
+
+import io
+import os
+import time
+import secrets
 from functools import wraps
 from xml.sax.saxutils import escape
-import httpx, jwt
+
 from dotenv import load_dotenv
-from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+
+# Load environment variables before importing application modules
+load_dotenv()
+
+import httpx
+import jwt
+import ai
+
+from flask import (
+    Flask, abort, flash, g, redirect,
+    render_template, request, send_file,
+    session, url_for
+)
+
 from flask_wtf import CSRFProtect
 from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 from supabase_auth.errors import AuthError
+
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate
-import ai
+
 from services.supabase_service import client
 
-load_dotenv()
+
+# --------------------------------------------------
+# 1. APPLICATION CONFIGURATION
+# --------------------------------------------------
+
 app = Flask(__name__)
-app.config.update(SECRET_KEY=os.getenv("SECRET_KEY") or os.urandom(32),
-    SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.getenv("HTTPS") == "1")
+
+app.config.update(
+    SECRET_KEY=os.getenv("SECRET_KEY") or secrets.token_hex(32),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("HTTPS") == "1",
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 7,
+)
+
 CSRFProtect(app)
 
-def keep(s):
-    session["at"], session["rt"] = s.access_token, s.refresh_token
+
+# --------------------------------------------------
+# 2. AUTHENTICATION SESSION
+# --------------------------------------------------
+
+def keep(auth_session):
+    if not auth_session:
+        raise RuntimeError("Authentication session is unavailable.")
+
+    session["at"] = auth_session.access_token
+    session["rt"] = auth_session.refresh_token
+    session.permanent = True
+
 
 @app.before_request
 def load_user():
+
     g.user = None
-    if "at" not in session or request.endpoint == "static": return
+    g.db = None
+
+    if "at" not in session:
+        return
+
+    if request.endpoint == "static":
+        return
+
     try:
-        claims = jwt.decode(session["at"], options={"verify_signature": False})
-        if claims["exp"] < time.time() + 60:
-            keep(client().auth.refresh_session(session["rt"]).session)
-            claims = jwt.decode(session["at"], options={"verify_signature": False})
+        # Decode token claims.
+        # Supabase/PostgREST validates the token when the
+        # authenticated database request is made.
+        claims = jwt.decode(
+            session["at"],
+            options={
+                "verify_signature": False,
+                "verify_exp": False
+            }
+        )
+
+        if not claims.get("sub"):
+            session.clear()
+            return
+
+        # Refresh token before expiry.
+        if claims.get("exp", 0) < time.time() + 60:
+
+            refresh_token = session.get("rt")
+
+            if not refresh_token:
+                session.clear()
+                return
+
+            refreshed = client().auth.refresh_session(refresh_token)
+
+            if not refreshed.session:
+                session.clear()
+                return
+
+            keep(refreshed.session)
+
+            claims = jwt.decode(
+                session["at"],
+                options={
+                    "verify_signature": False,
+                    "verify_exp": False
+                }
+            )
+
+        # Create authenticated Supabase client.
         g.db = client(session["at"])
-        rows = g.db.table("users").select("*").eq("id", claims["sub"]).execute().data  # Supabase verifies the token
+
+        # Fetch the current user's profile.
+        rows = (
+            g.db.table("users")
+            .select("*")
+            .eq("id", claims["sub"])
+            .execute()
+            .data
+        )
+
         g.user = rows[0] if rows else None
-    except (AuthError, APIError, jwt.PyJWTError):
+
+        if not g.user:
+            session.clear()
+            g.db = None
+
+    except (
+        AuthError,
+        APIError,
+        jwt.PyJWTError,
+        httpx.HTTPError,
+        KeyError,
+        TypeError,
+        ValueError
+    ) as e:
+
+        app.logger.warning("Authentication error: %r", e)
         session.clear()
+        g.user = None
+        g.db = None
+
+
+# --------------------------------------------------
+# 3. ERROR HANDLING
+# --------------------------------------------------
 
 @app.errorhandler(APIError)
 @app.errorhandler(AuthError)
@@ -43,156 +159,745 @@ def load_user():
 @app.errorhandler(httpx.HTTPError)
 @app.errorhandler(RuntimeError)
 def failed(e):
-    app.logger.error("%r", e)
-    return render_template("error.html", message=getattr(e, "message", str(e))), 502
+
+    app.logger.exception("Application service error")
+
+    try:
+        return render_template(
+            "error.html",
+            message=getattr(e, "message", str(e))
+        ), 502
+
+    except Exception:
+        return "A service error occurred. Please try again.", 502
+
+
+@app.errorhandler(403)
+def forbidden(e):
+    return render_template(
+        "error.html",
+        message="You do not have permission to access this page."
+    ), 403
+
+
+@app.errorhandler(404)
+def not_found(e):
+    return render_template(
+        "error.html",
+        message="The requested page was not found."
+    ), 404
+
+
+# --------------------------------------------------
+# 4. LOGIN PROTECTION
+# --------------------------------------------------
 
 def need(role=None):
+
     def wrap(f):
+
         @wraps(f)
-        def inner(*a, **k):
-            if not g.user: return redirect(url_for("login"))
-            if role and g.user["role"] != role: abort(403)
-            return f(*a, **k)
+        def inner(*args, **kwargs):
+
+            if not g.user:
+                return redirect(url_for("login"))
+
+            if role and g.user.get("role") != role:
+                abort(403)
+
+            return f(*args, **kwargs)
+
         return inner
+
     return wrap
 
-def topic_for(tid):
-    rows = g.db.table("topics").select("*").eq("id", tid).execute().data
-    return rows[0] if rows else abort(404)
 
-def make_pdf(t):
-    buf, st = io.BytesIO(), getSampleStyleSheet()
-    story = [Paragraph(escape(f"{t['subject']}: {t['name']}"), st["Title"])]
-    for line in t["notes"].splitlines():
-        if line.strip():
-            story.append(Paragraph(escape(line.lstrip("# ")), st["Heading2" if line.startswith("#") else "BodyText"]))
-    page = lambda c, d: c.drawRightString(550, 25, f"Page {d.page}")
-    SimpleDocTemplate(buf).build(story, onFirstPage=page, onLaterPages=page)
-    return buf.getvalue()
+# --------------------------------------------------
+# 5. TOPIC MANAGEMENT
+# --------------------------------------------------
+
+def topic_for(tid):
+
+    rows = (
+        g.db.table("topics")
+        .select("*")
+        .eq("id", tid)
+        .execute()
+        .data
+    )
+
+    if not rows:
+        abort(404)
+
+    return rows[0]
+
+
+# --------------------------------------------------
+# 6. PDF GENERATION
+# --------------------------------------------------
+
+def make_pdf(topic_data):
+
+    buffer = io.BytesIO()
+    styles = getSampleStyleSheet()
+
+    story = [
+        Paragraph(
+            escape(
+                f"{topic_data['subject']}: "
+                f"{topic_data['name']}"
+            ),
+            styles["Title"]
+        )
+    ]
+
+    notes = topic_data.get("notes") or ""
+
+    for line in notes.splitlines():
+
+        if not line.strip():
+            continue
+
+        if line.startswith("#"):
+            style = styles["Heading2"]
+            text = line.lstrip("# ").strip()
+        else:
+            style = styles["BodyText"]
+            text = line.strip()
+
+        story.append(
+            Paragraph(escape(text), style)
+        )
+
+    def add_page_number(canvas, document):
+        canvas.drawRightString(
+            550,
+            25,
+            f"Page {document.page}"
+        )
+
+    document = SimpleDocTemplate(buffer)
+
+    document.build(
+        story,
+        onFirstPage=add_page_number,
+        onLaterPages=add_page_number
+    )
+
+    buffer.seek(0)
+
+    return buffer.getvalue()
+
+
+# --------------------------------------------------
+# 7. SAVE GENERATED NOTES
+# --------------------------------------------------
 
 def save_notes(tid, **changes):
-    g.db.table("topics").update(changes).eq("id", tid).execute()
-    g.db.storage.from_("generated-pdfs").upload(f"{tid}.pdf", make_pdf(topic_for(tid)),
-        {"content-type": "application/pdf", "upsert": "true"})
+
+    g.db.table("topics").update(
+        changes
+    ).eq("id", tid).execute()
+
+    updated_topic = topic_for(tid)
+
+    pdf_data = make_pdf(updated_topic)
+
+    g.db.storage.from_("generated-pdfs").upload(
+        f"{tid}.pdf",
+        pdf_data,
+        {
+            "content-type": "application/pdf",
+            "upsert": "true"
+        }
+    )
+
+
+# --------------------------------------------------
+# 8. LOGIN AND REGISTRATION
+# --------------------------------------------------
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+
     if request.method == "POST":
-        f = request.form; auth = client().auth
-        cred = {"email": f["email"].strip().lower(), "password": f.get("password", "")}
+
+        form = request.form
+
+        email = form.get("email", "").strip().lower()
+        password = form.get("password", "")
+
+        if not email:
+            flash("Please enter your email address.")
+            return redirect(url_for("login"))
+
+        auth = client().auth
+
+        credentials = {
+            "email": email,
+            "password": password
+        }
+
         try:
-            if "reset" in f:
-                auth.reset_password_for_email(cred["email"], {"redirect_to": url_for("reset", _external=True)})
-                flash("If that account exists, a reset link has been sent.")
+
+            # Password reset request
+            if "reset" in form:
+
+                auth.reset_password_for_email(
+                    email,
+                    {
+                        "redirect_to": url_for(
+                            "reset",
+                            _external=True
+                        )
+                    }
+                )
+
+                flash(
+                    "If that account exists, "
+                    "a password reset link has been sent."
+                )
+
                 return redirect(url_for("login"))
-            if "name" in f:
-                r = auth.sign_up({**cred, "options": {"data": {"name": f["name"]}}})
+
+            # Registration
+            if "name" in form:
+
+                name = form.get("name", "").strip()
+
+                if not name or not password:
+                    flash("Please complete all required fields.")
+                    return redirect(url_for("login"))
+
+                result = auth.sign_up({
+                    **credentials,
+                    "options": {
+                        "data": {
+                            "name": name
+                        }
+                    }
+                })
+
+            # Normal login
             else:
-                r = auth.sign_in_with_password(cred)
+
+                if not password:
+                    flash("Please enter your password.")
+                    return redirect(url_for("login"))
+
+                result = auth.sign_in_with_password(
+                    credentials
+                )
+
+            session.clear()
+
+            if not result.session:
+
+                flash(
+                    "Please check your email and confirm "
+                    "your account before logging in."
+                )
+
+                return redirect(url_for("login"))
+
+            keep(result.session)
+
+            return redirect(url_for("home"))
+
         except AuthError as e:
-            flash(e.message); return redirect(url_for("login"))
-        session.clear()
-        if not r.session:
-            flash("Check your email to confirm your account, then log in."); return redirect(url_for("login"))
-        keep(r.session); return redirect(url_for("home"))
+
+            flash(getattr(e, "message", "Login failed."))
+            return redirect(url_for("login"))
+
     return render_template("login.html")
+
+
+# --------------------------------------------------
+# 9. PASSWORD RESET
+# --------------------------------------------------
 
 @app.route("/reset", methods=["GET", "POST"])
 def reset():
+
     if request.method == "POST":
+
+        access_token = request.form.get("at", "")
+        refresh_token = request.form.get("rt", "")
+        password = request.form.get("password", "")
+
+        if not access_token or not refresh_token or not password:
+            flash("Please complete all password reset fields.")
+            return redirect(url_for("reset"))
+
         auth = client().auth
-        auth.set_session(request.form["at"], request.form["rt"])
-        auth.update_user({"password": request.form["password"]})
-        session.clear(); flash("Password changed. Log in with it.")
+
+        auth.set_session(
+            access_token,
+            refresh_token
+        )
+
+        auth.update_user({
+            "password": password
+        })
+
+        session.clear()
+
+        flash("Password changed successfully. Please log in.")
+
         return redirect(url_for("login"))
+
     return render_template("reset.html")
+
+
+# --------------------------------------------------
+# 10. LOGOUT
+# --------------------------------------------------
 
 @app.post("/logout")
 def logout():
-    if g.user:
-        try: g.db.auth.admin.sign_out(session["at"])
-        except (AuthError, httpx.HTTPError) as e: app.logger.warning("%r", e)
-    session.clear(); return redirect(url_for("login"))
+
+    # Clear the local application session.
+    # Supabase access tokens expire independently.
+    session.clear()
+
+    return redirect(url_for("login"))
+
+
+# --------------------------------------------------
+# 11. HOME DASHBOARD
+# --------------------------------------------------
 
 @app.route("/", methods=["GET", "POST"])
 @need()
 def home():
+
     if request.method == "POST":
-        if g.user["role"] != "faculty": abort(403)
-        g.db.table("topics").insert({k: request.form[k] for k in ("subject", "name", "subtopics")}).execute()
+
+        if g.user.get("role") != "faculty":
+            abort(403)
+
+        subject = request.form.get("subject", "").strip()
+        name = request.form.get("name", "").strip()
+        subtopics = request.form.get("subtopics", "").strip()
+
+        if not subject or not name or not subtopics:
+            flash("Please enter subject, topic and subtopics.")
+            return redirect(url_for("home"))
+
+        g.db.table("topics").insert({
+            "subject": subject,
+            "name": name,
+            "subtopics": subtopics
+        }).execute()
+
+        flash("Topic added successfully.")
+
         return redirect(url_for("home"))
-    return render_template("home.html", topics=g.db.table("topics").select("*").order("id").execute().data,
-        attempts=g.db.table("attempts").select("*").neq("status", "open").order("id").execute().data)
+
+    topics = (
+        g.db.table("topics")
+        .select("*")
+        .order("id")
+        .execute()
+        .data
+    )
+
+    attempts = (
+        g.db.table("attempts")
+        .select("*")
+        .neq("status", "open")
+        .order("id")
+        .execute()
+        .data
+    )
+
+    return render_template(
+        "home.html",
+        topics=topics,
+        attempts=attempts
+    )
+
+
+# --------------------------------------------------
+# 12. TOPIC DETAILS
+# --------------------------------------------------
 
 @app.route("/topic/<int:tid>")
 @need()
 def topic(tid):
-    qs = g.db.table("questions").select("*").eq("topic_id", tid).execute().data
-    return render_template("topic.html", t=topic_for(tid), qs=qs)
+
+    topic_data = topic_for(tid)
+
+    questions = (
+        g.db.table("questions")
+        .select("*")
+        .eq("topic_id", tid)
+        .execute()
+        .data
+    )
+
+    return render_template(
+        "topic.html",
+        t=topic_data,
+        qs=questions
+    )
+
+
+# --------------------------------------------------
+# 13. FACULTY TOPIC ACTIONS
+# --------------------------------------------------
 
 @app.post("/topic/<int:tid>/<action>")
 @need("faculty")
 def manage(tid, action):
-    t = topic_for(tid)
+
+    topic_data = topic_for(tid)
+
     try:
+
+        # Generate study notes
         if action == "notes":
-            save_notes(tid, notes=ai.notes(t["subject"], t["name"], t["subtopics"]), approved=False)
+
+            generated_notes = ai.notes(
+                topic_data["subject"],
+                topic_data["name"],
+                topic_data["subtopics"]
+            )
+
+            save_notes(
+                tid,
+                notes=generated_notes,
+                approved=False
+            )
+
+            flash("Study notes generated successfully.")
+
+        # Save or approve notes
         elif action == "save":
-            save_notes(tid, notes=request.form["notes"], approved="approve" in request.form)
+
+            notes = request.form.get("notes", "")
+            approved = "approve" in request.form
+
+            save_notes(
+                tid,
+                notes=notes,
+                approved=approved
+            )
+
+            flash("Notes saved successfully.")
+
+        # Generate questions
         elif action == "questions":
-            old = [q["text"] for q in g.db.table("questions").select("text").eq("topic_id", tid).execute().data]
-            new = ai.questions(t["subject"], t["name"], t["subtopics"], old)
-            rows = [{"topic_id": tid, **{k: q.get(k) for k in ("text", "kind", "marks", "options", "answer")}} for q in new]
-            if rows: g.db.table("questions").insert(rows).execute()
-            flash(f"Added {len(rows)} new questions.")
-        else: abort(404)
+
+            old_questions = (
+                g.db.table("questions")
+                .select("text")
+                .eq("topic_id", tid)
+                .execute()
+                .data
+            )
+
+            old_texts = [
+                q["text"] for q in old_questions
+            ]
+
+            new_questions = ai.questions(
+                topic_data["subject"],
+                topic_data["name"],
+                topic_data["subtopics"],
+                old_texts
+            )
+
+            rows = [
+                {
+                    "topic_id": tid,
+                    **{
+                        key: question.get(key)
+                        for key in (
+                            "text",
+                            "kind",
+                            "marks",
+                            "options",
+                            "answer"
+                        )
+                    }
+                }
+                for question in new_questions
+            ]
+
+            if rows:
+                g.db.table("questions").insert(
+                    rows
+                ).execute()
+
+            flash(
+                f"Successfully added {len(rows)} new questions."
+            )
+
+        else:
+            abort(404)
+
     except (ValueError, KeyError, TypeError, AttributeError) as e:
-        app.logger.exception(e); flash("The AI reply could not be used. Try again.")
+
+        app.logger.exception("Topic processing error: %r", e)
+
+        flash(
+            "The generated content could not be processed. "
+            "Please try again."
+        )
+
     except Exception as e:
-        if not type(e).__module__.startswith("anthropic"): raise
-        app.logger.exception(e); flash("AI service failed. Check the API key and try again.")
-    return redirect(url_for("topic", tid=tid))
+
+        if type(e).__module__.startswith("anthropic"):
+
+            app.logger.exception("AI service error: %r", e)
+
+            flash(
+                "AI service failed. Check your API key and try again."
+            )
+
+        else:
+            raise
+
+    return redirect(
+        url_for("topic", tid=tid)
+    )
+
+
+# --------------------------------------------------
+# 14. DOWNLOAD PDF
+# --------------------------------------------------
 
 @app.route("/topic/<int:tid>/pdf")
 @need()
 def pdf(tid):
+
     topic_for(tid)
-    link = g.db.storage.from_("generated-pdfs").create_signed_url(f"{tid}.pdf", 60, {"download": True})
-    return redirect(link["signedURL"])
+
+    result = (
+        g.db.storage
+        .from_("generated-pdfs")
+        .create_signed_url(
+            f"{tid}.pdf",
+            60,
+            {"download": True}
+        )
+    )
+
+    signed_url = result.get("signedURL")
+
+    if not signed_url:
+        raise RuntimeError("Could not generate PDF download link.")
+
+    return redirect(signed_url)
+
+
+# --------------------------------------------------
+# 15. START STUDENT TEST
+# --------------------------------------------------
 
 @app.post("/topic/<int:tid>/test")
 @need("student")
 def start(tid):
-    aid = g.db.rpc("start_test", {"tid": tid}).execute().data
-    if not aid:
-        flash("No unseen questions left. Ask your faculty to generate more."); return redirect(url_for("topic", tid=tid))
-    return redirect(url_for("attempt", aid=aid))
+
+    topic_for(tid)
+
+    attempt_id = (
+        g.db.rpc(
+            "start_test",
+            {"tid": tid}
+        )
+        .execute()
+        .data
+    )
+
+    if not attempt_id:
+
+        flash(
+            "No unseen questions are available. "
+            "Ask your faculty to generate more questions."
+        )
+
+        return redirect(
+            url_for("topic", tid=tid)
+        )
+
+    return redirect(
+        url_for("attempt", aid=attempt_id)
+    )
+
+
+# --------------------------------------------------
+# 16. STUDENT TEST AND FACULTY EVALUATION
+# --------------------------------------------------
 
 @app.route("/attempt/<int:aid>", methods=["GET", "POST"])
 @need()
 def attempt(aid):
-    a = g.db.rpc("view_attempt", {"aid": aid}).execute().data
-    qs = a["qs"]
-    if request.method == "POST":
-        f = request.form
-        if a["status"] == "open" and a["mine"]:
-            g.db.rpc("submit_test", {"aid": aid, "answers": {str(q["id"]): f.get(f"q{q['id']}", "") for q in qs}}).execute()
-            return redirect(url_for("attempt", aid=aid))
-        if not a["owner"] or a["status"] == "open": abort(403)
-        try:
-            res = [dict(r, marks=max(0, min(float(f[f"m{i}"]), qs[i]["marks"])), feedback=f[f"f{i}"]) for i, r in enumerate(a["results"])]
-        except ValueError: abort(400)
-        if "suggest" in f:
-            try:
-                for q, r in zip(qs, res):
-                    if q["kind"] == "written" and r["answer"].strip():
-                        r["marks"], r["feedback"] = ai.mark(q["text"], q["answer"], r["answer"], q["marks"])
-            except Exception as e:
-                app.logger.exception(e); flash("AI marking failed. Enter the marks yourself.")
-            a["results"] = res
-            return render_template("attempt.html", a=a, qs=qs, owner=True)
-        g.db.rpc("release", {"aid": aid, "new_results": res}).execute()
-        return redirect(url_for("home"))
-    return render_template("attempt.html", a=a, qs=qs, owner=a["owner"], left=a["left"])
 
-if __name__ == "__main__": app.run()
+    attempt_data = (
+        g.db.rpc(
+            "view_attempt",
+            {"aid": aid}
+        )
+        .execute()
+        .data
+    )
+
+    if not attempt_data:
+        abort(404)
+
+    questions = attempt_data["qs"]
+
+    if request.method == "POST":
+
+        form = request.form
+
+        # Student submits answers
+        if (
+            attempt_data["status"] == "open"
+            and attempt_data["mine"]
+        ):
+
+            answers = {
+                str(question["id"]): form.get(
+                    f"q{question['id']}", ""
+                )
+                for question in questions
+            }
+
+            g.db.rpc(
+                "submit_test",
+                {
+                    "aid": aid,
+                    "answers": answers
+                }
+            ).execute()
+
+            flash("Your answers were submitted successfully.")
+
+            return redirect(
+                url_for("attempt", aid=aid)
+            )
+
+        # Only the owning faculty member can evaluate.
+        if (
+            not attempt_data["owner"]
+            or attempt_data["status"] == "open"
+        ):
+            abort(403)
+
+        try:
+
+            results = []
+
+            for index, result in enumerate(
+                attempt_data["results"]
+            ):
+
+                marks = float(
+                    form[f"m{index}"]
+                )
+
+                maximum = float(
+                    questions[index]["marks"]
+                )
+
+                if not 0 <= marks <= maximum:
+                    raise ValueError("Invalid marks.")
+
+                results.append({
+                    **result,
+                    "marks": marks,
+                    "feedback": form.get(
+                        f"f{index}", ""
+                    )
+                })
+
+        except (ValueError, KeyError, TypeError):
+            abort(400)
+
+        # AI-assisted answer evaluation
+        if "suggest" in form:
+
+            try:
+
+                for question, result in zip(
+                    questions,
+                    results
+                ):
+
+                    if (
+                        question["kind"] == "written"
+                        and result["answer"].strip()
+                    ):
+
+                        marks, feedback = ai.mark(
+                            question["text"],
+                            question["answer"],
+                            result["answer"],
+                            question["marks"]
+                        )
+
+                        result["marks"] = max(
+                            0,
+                            min(float(marks), float(question["marks"]))
+                        )
+
+                        result["feedback"] = feedback
+
+            except Exception as e:
+
+                app.logger.exception(
+                    "AI evaluation error: %r", e
+                )
+
+                flash(
+                    "AI evaluation failed. "
+                    "Please enter marks manually."
+                )
+
+            attempt_data["results"] = results
+
+            return render_template(
+                "attempt.html",
+                a=attempt_data,
+                qs=questions,
+                owner=True
+            )
+
+        # Faculty releases evaluated results
+        g.db.rpc(
+            "release",
+            {
+                "aid": aid,
+                "new_results": results
+            }
+        ).execute()
+
+        flash("Evaluation completed successfully.")
+
+        return redirect(
+            url_for("home")
+        )
+
+    return render_template(
+        "attempt.html",
+        a=attempt_data,
+        qs=questions,
+        owner=attempt_data["owner"],
+        left=attempt_data.get("left")
+    )
+
+
+# --------------------------------------------------
+# 17. LOCAL DEVELOPMENT
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", 5000)),
+        debug=False
+    )
